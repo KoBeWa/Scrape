@@ -762,13 +762,69 @@ def probe_espn_projections(season: int, week: int) -> None:
         + (f", e.g. {found[:3]}" if found else ""))
 
 
+WAYBACK_CDX = "https://web.archive.org/cdx/search/cdx"
+
+
+def probe_wayback_projections(season: int) -> None:
+    """Logs which weekly projection pages of `season` the Wayback Machine kept (NFL.com, where the
+    league played then, and FantasyPros) and what one archived NFL.com page contains. Writes nothing."""
+    from collections import Counter
+    from urllib.parse import parse_qs, urlparse
+
+    def cdx(url: str) -> list[list[str]]:
+        try:
+            r = requests.get(WAYBACK_CDX, params={
+                "url": url, "from": f"{season}08", "to": f"{season + 1}01", "output": "json",
+                "fl": "timestamp,original", "filter": "statuscode:200", "collapse": "urlkey", "limit": 20000,
+            }, timeout=180)
+            r.raise_for_status()
+            return (r.json() or [])[1:]
+        except Exception as e:  # noqa: BLE001 - a probe only reports
+            log(f"  Wayback {season} {url}: {e}")
+            return []
+
+    nfl = cdx("fantasy.nfl.com/research/projections*")
+    weeks = Counter()
+    pages = []
+    for ts, url in nfl:
+        q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        if q.get("statSeason", str(season)) != str(season):
+            continue
+        if q.get("statType") == "weekProjectedStats" and q.get("statWeek"):
+            weeks[int(q["statWeek"])] += 1
+            pages.append((ts, url, q))
+        else:
+            weeks[q.get("statType", "?")] += 1
+    log(f"  Wayback {season} NFL.com: {len(nfl)} snapshots; by week/type: "
+        f"{sorted(weeks.items(), key=lambda kv: str(kv[0]).zfill(3))}")
+    if pages:
+        sample = sorted(pages, key=lambda p: (p[2].get("offset", "1") != "1", p[0]))[0]
+        log(f"  sample {sample[0]} {sample[1]}")
+        try:
+            html = requests.get(f"https://web.archive.org/web/{sample[0]}id_/{sample[1]}", timeout=120).text
+            rows = re.findall(r'class="playerNameAndInfo".*?>([^<]+)</a>.*?class="[^"]*stat projected[^"]*"[^>]*>\s*<span[^>]*>([\d.\-]+)', html, re.S)
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+            i = text.find("Fantasy Points")
+            log(f"  sample page: {len(html)} bytes, parsed rows {rows[:5]}")
+            log(f"  sample text: {text[i:i + 700] if i >= 0 else text[:700]}")
+        except Exception as e:  # noqa: BLE001
+            log(f"  sample fetch failed: {e}")
+
+    fp = cdx("fantasypros.com/nfl/projections/*")
+    fp_weeks = Counter()
+    for ts, url in fp:
+        q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        fp_weeks[(urlparse(url).path.rsplit("/", 1)[-1], q.get("week", "-"))] += 1
+    log(f"  Wayback {season} FantasyPros: {len(fp)} snapshots; {sorted(fp_weeks.items())[:40]}")
+
+
 def sync_projection_history(seasons: list[int], weeks: list[int]) -> None:
     """Sleeper's weekly player projections of past seasons into player_projections.
     Sleeper has them from 2018; for older seasons only ESPN is probed (nothing written)."""
     players = sleeper("players/nfl")
     for season in seasons:
         if season < 2018:
-            probe_espn_projections(season, 5)
+            probe_wayback_projections(season)
             continue
         total = 0
         for week in weeks:
