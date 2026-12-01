@@ -829,7 +829,7 @@ def import_nfl_projections(season: int, players: dict, weeks: list[int]) -> None
         if week > 17 or week not in weeks:
             continue
         rows: dict[str, dict] = {}
-        if len(stored.get(week, [])) >= 150:
+        if len(stored.get(week, [])) >= 250:
             for row in stored[week]:
                 key = row["sleeper_id"]
                 if key.startswith("nfl:"):
