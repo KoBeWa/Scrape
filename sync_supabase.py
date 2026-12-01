@@ -806,7 +806,8 @@ def probe_wayback_projections(season: int) -> None:
             text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
             i = text.find("Fantasy Points")
             log(f"  sample page: {len(html)} bytes, parsed rows {rows[:5]}")
-            log(f"  sample text: {text[i:i + 700] if i >= 0 else text[:700]}")
+            j = html.find("<tbody")
+            log(f"  sample html: {re.sub(chr(10), ' ', html[j:j + 2500]) if j >= 0 else 'no tbody'}")
         except Exception as e:  # noqa: BLE001
             log(f"  sample fetch failed: {e}")
 
