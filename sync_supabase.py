@@ -20,7 +20,10 @@ Environment:
   ONLY                optional, "transactions" rebuilds only the transactions
                       of SEASON, "elo" only the Elo ratings, "projections" only
                       the Sleeper projections of the upcoming week (WEEKS may
-                      name another week), "playoffs" only the playoff odds;
+                      name another week), "playoffs" only the playoff odds,
+                      "projection_history" Sleeper's player projections of
+                      past seasons (SEASONS, e.g. "2018-2025"; before 2018
+                      only ESPN is probed);
                       matchups, lineups and draft stay untouched
   DRY_RUN=1           print what would be written, write nothing
 """
@@ -440,6 +443,12 @@ def main():
     log(f"Season {season}: league {league_id} ({league.get('name')}), status {league.get('status')}")
 
     only = os.environ.get("ONLY", "").strip()
+    if only == "projection_history":
+        seasons = parse_weeks(os.environ.get("SEASONS", "")) or list(range(2015, season))
+        log(f"Projection history for {seasons} …")
+        sync_projection_history(seasons, parse_weeks(os.environ.get("WEEKS", "")) or list(range(1, last_week + 1)))
+        log("Done.")
+        return
     if only == "elo":
         sync_elo()
         log("Done.")
@@ -707,18 +716,15 @@ def projected_best(entry, half: dict[str, float], roster_positions, players) -> 
                           roster_positions, players)
 
 
-def sync_projections(season, week, league_id, roster_positions, players, managers, reg_weeks):
-    """Sleeper's player projections of `week` plus the projected result of every
-    matchup (best possible lineup of the whole roster, as in the Preview post).
-    Replaces the rows of that week on every run, so projections stay current."""
-    rows, half = {}, {}
+def projection_rows(season: int, week: int, players: dict) -> dict[str, dict]:
+    """player_projections rows of one week, all three scorings (seasons.scoring says which counts)."""
+    rows = {}
     for e in fetch_projections(season, week):
         pid = str(e.get("player_id") or "")
         st = e.get("stats") or {}
         if not pid or st.get("pts_half_ppr") is None:
             continue
         pl = e.get("player") or {}
-        half[pid] = float(st["pts_half_ppr"])
         rows[pid] = {
             "season_year": season, "week": week, "sleeper_id": pid,
             "player_name": player_name(players, pid),
@@ -728,6 +734,59 @@ def sync_projections(season, week, league_id, roster_positions, players, manager
             "pts_ppr": round(float(st.get("pts_ppr") or 0), 2),
             "pts_std": round(float(st.get("pts_std") or 0), 2),
         }
+    return rows
+
+
+ESPN_PLAYERS = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}/segments/0/leaguedefaults/1"
+
+
+def probe_espn_projections(season: int, week: int) -> None:
+    """Logs whether ESPN still serves projected points for an old week (standard scoring). Writes nothing."""
+    flt = {"players": {"limit": 50, "sortPercOwned": {"sortPriority": 1, "sortAsc": False}}}
+    try:
+        r = requests.get(ESPN_PLAYERS.format(season=season),
+                         params={"scoringPeriodId": week, "view": "kona_player_info"},
+                         headers={"X-Fantasy-Filter": json.dumps(flt)}, timeout=60)
+        r.raise_for_status()
+        players = (r.json() or {}).get("players") or []
+    except Exception as e:  # noqa: BLE001 - a probe only reports
+        log(f"  ESPN {season} week {week}: not reachable ({e})")
+        return
+    found = []
+    for p in players:
+        pl = p.get("player") or {}
+        for st in pl.get("stats") or []:
+            if st.get("statSourceId") == 1 and st.get("scoringPeriodId") == week and st.get("appliedTotal") is not None:
+                found.append((pl.get("fullName"), round(float(st["appliedTotal"]), 1)))
+    log(f"  ESPN {season} week {week}: {len(players)} players, {len(found)} with projected points"
+        + (f", e.g. {found[:3]}" if found else ""))
+
+
+def sync_projection_history(seasons: list[int], weeks: list[int]) -> None:
+    """Sleeper's weekly player projections of past seasons into player_projections.
+    Sleeper has them from 2018; for older seasons only ESPN is probed (nothing written)."""
+    players = sleeper("players/nfl")
+    for season in seasons:
+        if season < 2018:
+            probe_espn_projections(season, 5)
+            continue
+        total = 0
+        for week in weeks:
+            rows = projection_rows(season, week, players)
+            if not rows:
+                continue
+            sb_delete("player_projections", {"season_year": season, "week": week})
+            sb_insert("player_projections", list(rows.values()))
+            total += len(rows)
+        log(f"  {season}: {total} player_projections rows")
+
+
+def sync_projections(season, week, league_id, roster_positions, players, managers, reg_weeks):
+    """Sleeper's player projections of `week` plus the projected result of every
+    matchup (best possible lineup of the whole roster, as in the Preview post).
+    Replaces the rows of that week on every run, so projections stay current."""
+    rows = projection_rows(season, week, players)
+    half = {pid: r["pts_half_ppr"] for pid, r in rows.items()}
     if not rows:
         log(f"  week {week}: Sleeper has no projections yet – skipped")
         return
