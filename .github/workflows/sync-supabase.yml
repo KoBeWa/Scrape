@@ -6,9 +6,13 @@ name: Sync Saison → Supabase
 
 on:
   schedule:
-    # Dienstags 08:17 UTC (10:17 deutsche Sommerzeit) von September bis Januar,
-    # nach dem Monday Night Game. Außerhalb der Saison tut der Lauf nichts.
+    # Dienstags 08:17 UTC von September bis Januar, nach dem Monday Night Game.
+    # GitHub startet geplante Läufe oft stundenlang verspätet, daher zwei Reserve-Läufe
+    # (Dienstag 13:47, Mittwoch 05:47 UTC). Der Sync ist idempotent; außerhalb der Saison
+    # tut er nichts.
     - cron: "17 8 * 9-12,1 2"
+    - cron: "47 13 * 9-12,1 2"
+    - cron: "47 5 * 9-12,1 3"
   workflow_dispatch:
     inputs:
       season:
