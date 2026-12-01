@@ -744,6 +744,8 @@ def projection_rows(season: int, week: int, players: dict) -> dict[str, dict]:
 
 WAYBACK_CDX = "https://web.archive.org/cdx/search/cdx"
 NFL_TEAM_FIX = {"STL": "LAR", "LA": "LAR", "SD": "LAC", "OAK": "LV", "JAC": "JAX"}
+# Defences by nickname; the old names point to the franchise's Sleeper id
+NFL_DEF_FIX = {"redskins": "WAS", "footballteam": "WAS"}
 NFL_ROW = re.compile(
     r'<tr class="player-(\d+)[^"]*">.*?playerName[^>]*>([^<]+)</a>\s*<em>([^<]*)</em>'
     r'.*?class="playerWeekProjectedPts[^"]*">([^<]*)</span>', re.S)
@@ -754,10 +756,10 @@ def _norm_name(name: str) -> str:
     return re.sub(r"\s+(jr|sr|ii|iii|iv|v)$", "", n.strip()).replace(" ", "")
 
 
-def _wayback_get(url: str, params: dict | None = None, tries: int = 4) -> requests.Response | None:
+def _wayback_get(url: str, params: dict | None = None, tries: int = 6) -> requests.Response | None:
     """GET through the Wayback Machine, politely: a pause before every call, a long one after a 429."""
     for i in range(tries):
-        time.sleep(3)
+        time.sleep(6)
         try:
             r = requests.get(url, params=params, timeout=180)
         except requests.RequestException as e:
@@ -766,7 +768,7 @@ def _wayback_get(url: str, params: dict | None = None, tries: int = 4) -> reques
             continue
         if r.status_code == 429:
             log("    Wayback says too many requests, waiting")
-            time.sleep(90 * (i + 1))
+            time.sleep(120)
             continue
         return r if r.ok else None
     return None
@@ -789,50 +791,72 @@ def import_nfl_projections(season: int, players: dict, weeks: list[int]) -> None
         if q.get("statSeason") == str(season) and q.get("statType") == "weekProjectedStats" and q.get("statWeek", "").isdigit():
             pages[int(q["statWeek"])].append((ts, url))
 
-    # Sleeper ids by (name, position); a player must have been in the league by `season`
-    current = int(sleeper("state/nfl")["season"])
-    by_name: dict[tuple[str, str], list[str]] = defaultdict(list)
+    # Sleeper ids by name (and position). years_exp stops counting when a player retires, so it
+    # cannot tell who was in the league back then; it only breaks ties between namesakes.
+    by_name: dict[str, list[str]] = defaultdict(list)
     defense: dict[str, str] = {}
     for pid, p in players.items():
         pos = p.get("position")
         if pos == "DEF":
-            defense[pid] = pid
+            defense[_norm_name(p.get("last_name") or "")] = pid
             continue
-        if pos not in ("QB", "RB", "WR", "TE", "K"):
+        if pos not in ("QB", "RB", "WR", "TE", "K", "FB"):
             continue
-        rookie = current - int(p.get("years_exp") or 0)
-        if rookie <= season:
-            by_name[(_norm_name(p.get("full_name") or f"{p.get('first_name', '')} {p.get('last_name', '')}"), pos)].append(pid)
+        by_name[_norm_name(p.get("full_name") or f"{p.get('first_name', '')} {p.get('last_name', '')}")].append(pid)
+    for old, new in NFL_DEF_FIX.items():
+        if new in defense.values():
+            defense[old] = new
+
+    def match(name: str, pos: str | None, team: str | None) -> str | None:
+        if pos == "DEF":
+            return defense.get(_norm_name(name.split()[-1] if name.split() else ""))
+        cand = by_name.get(_norm_name(name), [])
+        for narrow in (
+            lambda c: players[c].get("position") == pos or (pos == "RB" and players[c].get("position") == "FB"),
+            lambda c: players[c].get("team") == team,
+        ):
+            if len(cand) > 1:
+                cand = [c for c in cand if narrow(c)] or cand
+        return cand[0] if len(cand) == 1 else None
+
+    # Weeks already loaded are not fetched again; their unmatched rows are matched anew
+    stored: dict[int, list[dict]] = defaultdict(list)
+    for row in sb_get(f"player_projections?select=*&season_year=eq.{season}&source=eq.nfl.com"):
+        stored[row["week"]].append(row)
 
     total = matched = 0
-    for week in sorted(pages):
+    for week in sorted(set(pages) | set(stored)):
         if week > 17 or week not in weeks:
             continue
         rows: dict[str, dict] = {}
-        for ts, url in pages[week]:
-            resp = _wayback_get(f"https://web.archive.org/web/{ts}id_/{url}")
-            if resp is None:
-                continue
-            for nfl_id, name, info, pts in NFL_ROW.findall(resp.text):
-                try:
-                    value = float(pts)
-                except ValueError:
+        if len(stored.get(week, [])) >= 150:
+            for row in stored[week]:
+                key = row["sleeper_id"]
+                if key.startswith("nfl:"):
+                    key = match(row["player_name"], row["position"], row["team"]) or key
+                rows[key] = {**row, "sleeper_id": key}
+            how = "stored rows"
+        else:
+            for ts, url in pages.get(week, []):
+                resp = _wayback_get(f"https://web.archive.org/web/{ts}id_/{url}")
+                if resp is None:
                     continue
-                parts = [x.strip() for x in info.split("-")]
-                pos = parts[0].upper() if parts and parts[0] else None
-                team = parts[1].upper() if len(parts) > 1 and parts[1] else None
-                team = NFL_TEAM_FIX.get(team, team)
-                if pos == "DEF":
-                    sid = team if team in defense else None
-                else:
-                    cand = by_name.get((_norm_name(name), pos or ""), [])
-                    sid = cand[0] if len(cand) == 1 else None
-                key = sid or f"nfl:{nfl_id}"
-                rows[key] = {
-                    "season_year": season, "week": week, "sleeper_id": key,
-                    "player_name": name.strip(), "position": pos, "team": team,
-                    "pts_std": round(value, 2), "pts_half_ppr": None, "pts_ppr": None, "source": "nfl.com",
-                }
+                for nfl_id, name, info, pts in NFL_ROW.findall(resp.text):
+                    try:
+                        value = float(pts)
+                    except ValueError:
+                        continue
+                    parts = [x.strip() for x in info.split("-")]
+                    pos = parts[0].upper() if parts and parts[0] else None
+                    team = parts[1].upper() if len(parts) > 1 and parts[1] else None
+                    team = NFL_TEAM_FIX.get(team, team)
+                    key = match(name, pos, team) or f"nfl:{nfl_id}"
+                    rows[key] = {
+                        "season_year": season, "week": week, "sleeper_id": key,
+                        "player_name": name.strip(), "position": pos, "team": team,
+                        "pts_std": round(value, 2), "pts_half_ppr": None, "pts_ppr": None, "source": "nfl.com",
+                    }
+            how = f"{len(pages.get(week, []))} pages"
         if not rows:
             continue
         sb_delete("player_projections", {"season_year": season, "week": week, "source": "nfl.com"})
@@ -840,7 +864,7 @@ def import_nfl_projections(season: int, players: dict, weeks: list[int]) -> None
         hit = sum(1 for k in rows if not k.startswith("nfl:"))
         total += len(rows)
         matched += hit
-        log(f"  {season} week {week}: {len(rows)} players from {len(pages[week])} pages, {hit} matched to Sleeper")
+        log(f"  {season} week {week}: {len(rows)} players from {how}, {hit} matched to Sleeper")
     log(f"  {season}: {total} NFL.com projections, {matched} matched to Sleeper ids")
 
 

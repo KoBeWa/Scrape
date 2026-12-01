@@ -40,7 +40,8 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The Wayback Machine import of old projections is throttled to a few pages a minute
+    timeout-minutes: ${{ inputs.only == 'projection_history' && 350 || 30 }}
     steps:
       - uses: actions/checkout@v4
 
