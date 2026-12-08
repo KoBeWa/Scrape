@@ -83,6 +83,7 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
     added = np.zeros((sims, t))
     weeks = sorted({w for w, _, _ in remaining})
     next_result = {}  # manager -> bool array: won the next game
+    game_won = []     # per remaining game: bool array, the first-named team won
     for w in weeks:
         for _, a, b in [g for g in remaining if g[0] == w]:
             ia, ib = idx[a], idx[b]
@@ -95,6 +96,7 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
             added[:, ib] += ~a_won
             pf[:, ia] += sa
             pf[:, ib] += sb
+            game_won.append(a_won)
             if w == weeks[0]:
                 next_result[a], next_result[b] = a_won, ~a_won
     # Rank: wins first, points for second (points for are far below 1e6)
@@ -131,7 +133,12 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
         res["odds_by_wins"] = by_wins
         out[m] = res
     if with_scenarios:
+        base_pf = np.array([record[m][3] for m in managers], float)
+        exact = exact_paths(managers, record, remaining, playoff_teams,
+                            game_won, pf - base_pf, made) if remaining else {}
         for m, sc in scenarios(managers, made, added, left).items():
+            if m in exact:
+                sc["exact"] = exact[m]
             out[m]["scenarios"] = sc
     return out
 
@@ -265,3 +272,162 @@ def odds_rows(season: int, week: int, model: str, managers: list[str],
             "sims": sims,
         })
     return rows
+
+
+EXACT_MAX_GAMES = 8   # 2^8 combinations of results; beyond that the paths are read off the simulation only
+OUT_OF_REACH = 100.0  # a points gap this large per remaining week is not made up (well under 1 % of weeks)
+
+
+def _outcome(m: str, wins: dict[str, float], pf: dict[str, float], playoff_teams: int,
+             h2h_won: dict[str, bool] | None, reach: float):
+    """Where `m` stands once every remaining game has a winner: in, out, or a points condition.
+
+    The table is wins first, points for second. When `m` shares the cut-off line with other teams
+    on the same wins, `m` is in when it out-scores at least `need` of them over the remaining weeks;
+    against rival x that means m's remaining points minus x's > pf[x] - pf[m] (the gap).
+    `h2h_won[x]` is set when the remaining games are one week and m plays x in it: a win then
+    means m outscored x that week, a loss the opposite, which settles some conditions outright.
+    A gap of `reach` points or more counts as settled either way."""
+    order = sorted(wins, key=lambda t: -wins[t])
+    v = wins[order[playoff_teams - 1]]
+    above = [t for t in wins if wins[t] > v]
+    group = [t for t in wins if wins[t] == v]
+    if wins[m] > v:
+        return ("in",)
+    if wins[m] < v:
+        return ("out",)
+    slots = playoff_teams - len(above)
+    if slots >= len(group):
+        return ("in",)
+    rivals = sorted(t for t in group if t != m)
+    need = len(group) - slots          # m must out-score at least this many of the rivals
+    open_rivals = []
+    for x in rivals:
+        gap = round(pf[x] - pf[m], 2)
+        if gap <= -reach:
+            need -= 1
+            continue
+        if gap >= reach:
+            continue
+        if h2h_won is not None and x in h2h_won:
+            if h2h_won[x] and gap < 0:
+                need -= 1
+                continue
+            if not h2h_won[x] and gap >= 0:
+                continue
+        open_rivals.append((x, gap))
+    if need <= 0:
+        return ("in",)
+    if len(open_rivals) < need:
+        return ("out",)
+    return ("pts", need, tuple(open_rivals))
+
+
+def _cover(points: dict[tuple, tuple]) -> dict[tuple, tuple]:
+    """Fewest cubes (None = either result) that cover every combination with its outcome:
+    prime implicants per outcome (Quine-McCluskey), then the largest first until all are covered."""
+    out = {}
+    for key in set(points.values()):
+        mine = {p for p, k in points.items() if k == key}
+        level, primes = set(mine), set()
+        while level:
+            nxt, used = set(), set()
+            for c in level:
+                for k in range(len(c)):
+                    if c[k] is None:
+                        continue
+                    o = c[:k] + (1 - c[k],) + c[k + 1:]
+                    if o in level:
+                        nxt.add(c[:k] + (None,) + c[k + 1:])
+                        used |= {c, o}
+            primes |= level - used
+            level = nxt
+        left = set(mine)
+
+        def covers(cube):
+            return {p for p in left if all(x is None or x == y for x, y in zip(cube, p))}
+        while left:
+            best = max(primes, key=lambda c: (len(covers(c)), sum(x is None for x in c)))
+            out[best] = key
+            left -= covers(best)
+    return out
+
+
+def exact_paths(managers, record, remaining, playoff_teams, game_won, added_pts, made) -> dict[str, dict]:
+    """Every combination of results of the remaining games, worked out exactly.
+
+    For each manager: the games that matter to them, and a short table of results (a winner per
+    game, or either) with what follows: in, out, or in when they out-score named rivals by a
+    given margin over the remaining weeks. The share of simulations and the chance per line come
+    from the simulation (`game_won`, `added_pts`, `made`). Only for few remaining games."""
+    games = list(remaining)
+    n = len(games)
+    if n == 0 or n > EXACT_MAX_GAMES:
+        return {}
+    weeks = len({w for w, _, _ in games})
+    one_week = weeks == 1
+    base_w = {m: record[m][0] + 0.5 * record[m][2] for m in managers}
+    pf = {m: record[m][3] for m in managers}
+    combos = range(1 << n)
+
+    def wins_of(c):
+        w = dict(base_w)
+        for j, (_, a, b) in enumerate(games):
+            w[a if c >> j & 1 else b] += 1
+        return w
+
+    all_wins = [wins_of(c) for c in combos]
+    sims = len(game_won[0])
+    sim_combo = np.zeros(sims, dtype=np.int64)
+    for j in range(n):
+        sim_combo |= game_won[j].astype(np.int64) << j
+    idx = {m: i for i, m in enumerate(managers)}
+
+    out = {}
+    for m in managers:
+        i = idx[m]
+        keys = []
+        for c in combos:
+            h2h = None
+            if one_week:
+                h2h = {}
+                for j, (_, a, b) in enumerate(games):
+                    if m == a: h2h[b] = bool(c >> j & 1)
+                    elif m == b: h2h[a] = not (c >> j & 1)
+            keys.append(_outcome(m, all_wins[c], pf, playoff_teams, h2h, OUT_OF_REACH * weeks))
+        relevant = [j for j in range(n) if any(keys[c] != keys[c ^ (1 << j)] for c in combos)]
+        # m's own games first, then by week
+        relevant.sort(key=lambda j: (m not in games[j][1:], games[j][0], j))
+        # Cubes over the relevant games: value per game 1 (first team wins), 0, or None (either)
+        cubes = {}
+        for c in combos:
+            if any(c >> j & 1 for j in range(n) if j not in relevant):
+                continue
+            cubes[tuple(c >> j & 1 for j in relevant)] = keys[c]
+        cubes = _cover(cubes)
+        rows = []
+        for cube, key in cubes.items():
+            sel = np.ones(sims, dtype=bool)
+            for k, j in enumerate(relevant):
+                if cube[k] is not None:
+                    sel &= ((sim_combo >> j) & 1) == cube[k]
+            cnt = int(sel.sum())
+            row = {
+                "when": list(cube),
+                "status": key[0],
+                "share": round(cnt / sims, 4),
+                "pct": round(float(made[sel, i].mean()), 4) if cnt else None,
+            }
+            if key[0] == "pts":
+                row["need"] = key[1]
+                row["beat"] = [{"rival": x, "gap": g} for x, g in key[2]]
+            rows.append(row)
+        rank = {"in": 0, "pts": 1, "out": 2}
+        rows.sort(key=lambda r: (rank[r["status"]], -r["share"]))
+        out[m] = {
+            "weeks": weeks,
+            "reach": OUT_OF_REACH * weeks,
+            "games": [{"week": games[j][0], "a": games[j][1], "b": games[j][2]} for j in relevant],
+            "rows": rows,
+        }
+    return out
