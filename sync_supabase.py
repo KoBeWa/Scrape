@@ -435,6 +435,15 @@ def main():
         raise SystemExit("Missing repository secret(s): " + ", ".join(missing))
     state = sleeper("state/nfl")
     season = int(os.environ.get("SEASON") or state["season"])
+    if os.environ.get("ONLY", "").strip() == "playoff_history":
+        # Past seasons from the stored games: SEASONS, or the one SEASON given, or 2015 to last season
+        seasons = parse_weeks(os.environ.get("SEASONS", "")) or (
+            [season] if os.environ.get("SEASON") else list(range(2015, int(state["season"]))))
+        seasons = [y for y in seasons if y < int(state["season"])]
+        log(f"Playoff odds history for {seasons} …")
+        sync_playoff_history(seasons)
+        log("Done.")
+        return
     if os.environ.get("ONLY", "").strip() == "projection_history":
         # Past seasons, independent of the league (it was on NFL.com before 2018): SEASONS, or the
         # one SEASON given, or every season from 2015 up to the last one
@@ -1005,6 +1014,52 @@ def sync_playoff_odds(season, league_id, reg_weeks, done, managers, players, ros
     best = max(names, key=lambda m: result[m]["playoff_pct"])
     log(f"  playoff_odds: {len(rows)} rows (after week {done}), playoff_schedule: {len(sched)} rows;"
         f" top {best} {result[best]['playoff_pct']:.0%}")
+
+
+def sync_playoff_history(seasons: list[int]) -> None:
+    """Playoff odds of past seasons after every regular-season week (and before week 1), as the
+    weekly sync would have shown them: season averages so far, and for the next week the
+    projection of the starters each manager actually set (v_matchup_projections, where complete).
+    Stored in playoff_odds with model "history"."""
+    info = {int(r["year"]): r for r in sb_get("seasons?select=year,reg_season_weeks,playoff_teams")}
+    for season in seasons:
+        reg = int(info[season]["reg_season_weeks"])
+        teams = int(info[season]["playoff_teams"])
+        games = sb_get(f"weekly_matchups?select=week,manager_a,score_a,manager_b,score_b"
+                       f"&season_year=eq.{season}&is_playoff=eq.false&week=lte.{reg}")
+        if not games:
+            log(f"  {season}: no games – skipped")
+            continue
+        proj = {(int(r["week"]), r["manager_id"]): float(r["proj"])
+                for r in sb_get(f"v_matchup_projections?select=week,manager_id,proj"
+                                f"&season_year=eq.{season}&complete=eq.true&is_playoff=eq.false")
+                if r["proj"] is not None}
+        names = sorted({g["manager_a"] for g in games} | {g["manager_b"] for g in games})
+        by_week = defaultdict(list)
+        for g in games:
+            by_week[int(g["week"])].append(g)
+        rows = []
+        for k in range(0, reg):
+            rec = {m: [0, 0, 0, 0.0] for m in names}
+            played = {m: [] for m in names}
+            for w in range(1, k + 1):
+                for g in by_week[w]:
+                    a, b, sa, sb_ = g["manager_a"], g["manager_b"], float(g["score_a"]), float(g["score_b"])
+                    rec[a][3] += sa; rec[b][3] += sb_
+                    played[a].append(sa); played[b].append(sb_)
+                    if sa > sb_: rec[a][0] += 1; rec[b][1] += 1
+                    elif sb_ > sa: rec[b][0] += 1; rec[a][1] += 1
+                    else: rec[a][2] += 1; rec[b][2] += 1
+            record = {m: tuple(v) for m, v in rec.items()}
+            remaining = [(w, g["manager_a"], g["manager_b"]) for w in range(k + 1, reg + 1) for g in by_week[w]]
+            mean, sd, _ = team_params(played)
+            next_proj = {key: v for key, v in proj.items() if key[0] == k + 1}
+            mu = expected_scores(remaining, mean, next_proj)
+            res = simulate(names, record, remaining, mu, sd, teams, sims=SIMS)
+            rows += odds_rows(season, k, "history", names, record, res, SIMS)
+        sb_delete("playoff_odds", {"season_year": season})
+        sb_insert("playoff_odds", rows)
+        log(f"  {season}: playoff odds after weeks 0-{reg - 1} ({len(rows)} rows)")
 
 
 def sync_draft(season, league_id, managers, players, espn, nfl_players):
