@@ -40,6 +40,7 @@ import sys
 import time
 from collections import defaultdict
 
+import numpy as np
 import requests
 from urllib.parse import parse_qs, urlparse
 
@@ -1016,10 +1017,15 @@ def sync_playoff_odds(season, league_id, reg_weeks, done, managers, players, ros
         f" top {best} {result[best]['playoff_pct']:.0%}")
 
 
+ESPN_LAST_SEASON = 2021  # until then ties on wins went by head-to-head among the tied teams, then points
+HISTORY_SIMS = 5000      # the head-to-head tiebreak is worked out per simulation, so fewer runs
+
+
 def sync_playoff_history(seasons: list[int]) -> None:
     """Playoff odds of past seasons after every regular-season week (and before week 1), as the
     weekly sync would have shown them: season averages so far, and for the next week the
     projection of the starters each manager actually set (v_matchup_projections, where complete).
+    The tiebreak is the one of the season's platform: ESPN (head-to-head) until 2021, then Sleeper.
     Stored in playoff_odds with model "history"."""
     info = {int(r["year"]): r for r in sb_get("seasons?select=year,reg_season_weeks,playoff_teams")}
     for season in seasons:
@@ -1055,8 +1061,17 @@ def sync_playoff_history(seasons: list[int]) -> None:
             mean, sd, _ = team_params(played)
             next_proj = {key: v for key, v in proj.items() if key[0] == k + 1}
             mu = expected_scores(remaining, mean, next_proj)
-            res = simulate(names, record, remaining, mu, sd, teams, sims=SIMS)
-            rows += odds_rows(season, k, "history", names, record, res, SIMS)
+            h2h = None
+            if season <= ESPN_LAST_SEASON:
+                ix = {m: i for i, m in enumerate(names)}
+                h2h = np.zeros((len(names), len(names)))
+                for w in range(1, k + 1):
+                    for g in by_week[w]:
+                        a, b, sa, sb_ = g["manager_a"], g["manager_b"], float(g["score_a"]), float(g["score_b"])
+                        if sa > sb_: h2h[ix[a], ix[b]] += 1
+                        elif sb_ > sa: h2h[ix[b], ix[a]] += 1
+            res = simulate(names, record, remaining, mu, sd, teams, sims=HISTORY_SIMS, h2h=h2h)
+            rows += odds_rows(season, k, "history", names, record, res, HISTORY_SIMS)
         sb_delete("playoff_odds", {"season_year": season})
         sb_insert("playoff_odds", rows)
         log(f"  {season}: playoff odds after weeks 0-{reg - 1} ({len(rows)} rows)")

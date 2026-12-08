@@ -73,8 +73,12 @@ def win_probability(mu_a: float, sd_a: float, mu_b: float, sd_b: float) -> float
 def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]],
              remaining: list[tuple[int, str, str]], mu: dict[tuple[int, str], float],
              sd: dict[str, float], playoff_teams: int, sims: int = SIMS, seed: int = 7,
-             with_scenarios: bool = False) -> dict[str, dict]:
-    """Play the remaining weeks `sims` times. `record` is (wins, losses, ties, points for)."""
+             with_scenarios: bool = False, h2h: np.ndarray | None = None) -> dict[str, dict]:
+    """Play the remaining weeks `sims` times. `record` is (wins, losses, ties, points for).
+
+    `h2h` (wins of i against j in the games played so far, in `managers` order) switches the
+    tiebreak to the one ESPN used until 2021: head-to-head record among the teams tied on wins,
+    then points for. Without it ties go by points for (Sleeper)."""
     rng = np.random.default_rng(seed)
     idx = {m: i for i, m in enumerate(managers)}
     t = len(managers)
@@ -84,6 +88,7 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
     weeks = sorted({w for w, _, _ in remaining})
     next_result = {}  # manager -> bool array: won the next game
     game_won = []     # per remaining game: bool array, the first-named team won
+    game_idx = []     # per remaining game: (index a, index b)
     for w in weeks:
         for _, a, b in [g for g in remaining if g[0] == w]:
             ia, ib = idx[a], idx[b]
@@ -97,10 +102,13 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
             pf[:, ia] += sa
             pf[:, ib] += sb
             game_won.append(a_won)
+            game_idx.append((ia, ib))
             if w == weeks[0]:
                 next_result[a], next_result[b] = a_won, ~a_won
     # Rank: wins first, points for second (points for are far below 1e6)
     key = wins * 1e6 + pf
+    if h2h is not None:
+        key = key + _h2h_bonus(wins, h2h, game_idx, game_won)
     order = np.argsort(-key, axis=1)
     rank = np.empty_like(order)
     rank[np.arange(sims)[:, None], order] = np.arange(t)
@@ -141,6 +149,30 @@ def simulate(managers: list[str], record: dict[str, tuple[int, int, int, float]]
                 sc["exact"] = exact[m]
             out[m]["scenarios"] = sc
     return out
+
+
+def _h2h_bonus(wins: np.ndarray, h2h: np.ndarray, game_idx, game_won) -> np.ndarray:
+    """Per simulation and team: head-to-head win share against the other teams on the same wins,
+    scaled to sit between wins (1e6) and points for (< 1e5)."""
+    sims, t = wins.shape
+    bonus = np.zeros((sims, t))
+    for s_ in range(sims):
+        hw = h2h.copy()
+        for (ia, ib), won in zip(game_idx, game_won):
+            if won[s_]:
+                hw[ia, ib] += 1
+            else:
+                hw[ib, ia] += 1
+        w = wins[s_]
+        for i in range(t):
+            same = (w == w[i])
+            same[i] = False
+            if not same.any():
+                continue
+            g_w = hw[i, same].sum()
+            g_n = g_w + hw[same, i].sum()
+            bonus[s_, i] = (g_w / g_n if g_n else 0.5) * 5e5
+    return bonus
 
 
 SURE = 0.99           # "sicher drin" / "raus" at 99 % / 1 %
