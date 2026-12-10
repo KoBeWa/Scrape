@@ -1,0 +1,44 @@
+name: Playoff-Challenge → Supabase
+
+# Schreibt NFL-Playoff-Spiele mit Anstoßzeiten, die Playoff-Teams und ihre Spieler nach
+# Supabase und überträgt die Aufstellungen in die nächste Runde. Läuft im Januar und
+# Februar alle zwei Stunden; außerhalb der Playoffs tut der Lauf nichts.
+
+on:
+  schedule:
+    - cron: "11 */2 * 1,2 *"
+  workflow_dispatch:
+    inputs:
+      season:
+        description: "Saison (leer = aktuelle)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Nur anzeigen, nichts schreiben"
+        type: boolean
+        default: false
+
+concurrency:
+  group: playoff-challenge
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests pandas numpy
+
+      - name: Sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SEASON: ${{ inputs.season }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python playoff_challenge.py
